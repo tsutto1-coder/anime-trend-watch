@@ -121,8 +121,12 @@ SEASON_JA = {"winter": "冬", "spring": "春", "summer": "夏", "autumn": "秋"}
 # 1. データ収集
 # ============================================================
 
+# 通信時の名乗り。Python標準の名乗り(Python-urllib)はAniListなどに自動で拒否されるため、用途を明記する
+UA = "ANIME-TOP10/1.0 (anime ranking digest; +https://github.com/)"
+
+
 def http_get_json_h(url: str, headers: dict) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "anime-trend-watch/1.0", **headers})
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json", **headers})
     with urllib.request.urlopen(req, timeout=30) as res:
         return json.loads(res.read().decode("utf-8"))
 
@@ -167,7 +171,7 @@ query ($perPage: Int) {
 def fetch_anilist(src: dict, now: datetime) -> dict:
     data = base.http_post_json("https://graphql.anilist.co", {"query": ANILIST_QUERY,
                                                               "variables": {"perPage": src["max_rank"]}},
-                               {"Accept": "application/json"})
+                               {"Accept": "application/json", "User-Agent": UA})
     entries = []
     for m in (data.get("data") or {}).get("Page", {}).get("media", []):
         t = m.get("title") or {}
