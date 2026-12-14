@@ -1,0 +1,98 @@
+# ANIME TOP10 を GitHub Actions で手動実行する(anime-trend-watch リポジトリ用)
+# 使い方: リポジトリの「Actions」タブ → 「ANIME TOP10」→「Run workflow」
+name: ANIME TOP10
+
+on:
+  workflow_dispatch:
+    inputs:
+      make_video:
+        description: "動画も生成する(SNS用 reel/feed + YouTube用 youtube.mp4・サムネイル)"
+        type: boolean
+        default: true
+      update_playlist:
+        description: "アニメ用チャンネルの固定プレイリストを今回の1位→10位に入れ替える"
+        type: boolean
+        default: true
+      upload_drive:
+        description: "Googleドライブ「ANIME TOP10」に保存する"
+        type: boolean
+        default: true
+      demo:
+        description: "デモデータで試す(APIキー不要・履歴は保存しない)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # 順位履歴(data/anime_rankings.json)をリポジトリに書き戻すため
+
+concurrency:
+  group: anime-top10
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # manual_charts/anime/*.csv の更新日をgit履歴から判定するため
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 日本語フォントとffmpegを入れる
+        if: ${{ inputs.make_video }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q fonts-noto-cjk ffmpeg
+
+      - name: Pythonライブラリを入れる
+        run: pip install -r requirements.txt
+
+      - name: アニメTOP10(集計・投稿文・動画)
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          ANNICT_TOKEN: ${{ secrets.ANNICT_TOKEN }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GOOGLE_TOKEN_JSON: ${{ secrets.GOOGLE_TOKEN_JSON }}
+          ANIME_YOUTUBE_TOKEN_JSON: ${{ secrets.ANIME_YOUTUBE_TOKEN_JSON }}
+          ANIME_YOUTUBE_CHANNEL_URL: ${{ vars.ANIME_YOUTUBE_CHANNEL_URL }}
+          ANIME_YOUTUBE_PLAYLIST_ID: ${{ vars.ANIME_YOUTUBE_PLAYLIST_ID }}
+          OPT_DEMO: ${{ inputs.demo }}
+          OPT_VIDEO: ${{ inputs.make_video }}
+          OPT_DRIVE: ${{ inputs.upload_drive }}
+          OPT_PLAYLIST: ${{ inputs.update_playlist }}
+        run: |
+          [ -z "$ANNICT_TOKEN" ] && echo "::warning::Secrets に ANNICT_TOKEN がありません(国内の視聴者数が集計に入りません)"
+          ARGS=()
+          [ "$OPT_DEMO" = "true" ]  && ARGS+=(--demo)
+          [ "$OPT_VIDEO" = "true" ] && ARGS+=(--video)
+          [ "$OPT_DRIVE" = "true" ] && ARGS+=(--upload-drive)
+          [ "$OPT_PLAYLIST" = "true" ] && ARGS+=(--update-playlist)
+          python anime_trend_watch.py "${ARGS[@]}"
+
+      - name: 生成物をActionsにも保存(30日間ダウンロード可)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: anime-outputs-${{ github.run_number }}
+          path: outputs/
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: 順位履歴をリポジトリに保存
+        if: ${{ success() && !inputs.demo }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          [ -f data/anime_rankings.json ] && git add data/anime_rankings.json
+          if git diff --cached --quiet; then
+            echo "履歴の変更なし"
+          else
+            git commit -m "アニメランキング履歴を更新 (${{ github.run_number }})"
+            git push
+          fi
