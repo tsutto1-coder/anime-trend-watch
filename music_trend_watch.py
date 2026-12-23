@@ -79,8 +79,13 @@ CONFIG = {
     "tiktok_hashtags": "#邦楽 #邦楽ランキング #今週の邦楽 #音楽好きと繋がりたい #おすすめ曲",
     "top_n": 10,
 
-    # Claudeモデル(コスト重視なら claude-haiku-4-5-20251001。web_fetchは対応モデルのみ)
-    "claude_model": "claude-sonnet-5-5",
+    # ── API費用を抑える設定 ──
+    # 判定・抽出・短文作成だけなので、いちばん安い Haiku で十分
+    "claude_model": "claude-haiku-4-5-20251001",
+    # チャートのページは自分で取得して文字だけにし、ランキング部分(この文字数まで)だけをClaudeに渡す
+    "chart_text_chars": 9000,
+    # 直接取得できなかったときに、Claudeのweb_fetchでページ丸ごと読ませるか(高額になるので既定は使わない)
+    "allow_web_fetch_fallback": False,
     "web_fetch_tool": "web_fetch_20250910",
 
     # 公開日がこれより古いチャートは集計しない(週間チャートの更新漏れ対策)
@@ -91,7 +96,7 @@ CONFIG = {
     "web_sources": [
         {"id": "billboard_hot100", "label": "Billboard JAPAN Hot 100",
          "url": "https://www.billboard-japan.com/charts/detail?a=hot100",
-         "domains": ["billboard-japan.com"], "weight": 3.0, "max_rank": 50},
+         "domains": ["billboard-japan.com"], "weight": 3.0, "max_rank": 30},
         {"id": "billboard_ugc", "label": "Billboard JAPAN Top User Generated Songs",
          "url": "https://www.billboard-japan.com/charts/detail?a=ugc",
          "domains": ["billboard-japan.com"], "weight": 1.5, "max_rank": 20},
@@ -117,7 +122,7 @@ CONFIG = {
     # ── YouTube 新着MVの勢い(補助指標。YOUTUBE_API_KEY がある場合のみ) ──
     "youtube_discovery": {
         "enabled": True, "id": "youtube_new_mv", "label": "YouTube 新着MVの勢い",
-        "weight": 1.0, "max_rank": 20, "lookback_days": 14, "max_candidates": 30,
+        "weight": 1.0, "max_rank": 20, "lookback_days": 14, "max_candidates": 20,
         "min_duration_sec": 60, "max_duration_sec": 600,
         "queries": ["MV", "Music Video", "Official Music Video", "ミュージックビデオ",
                     "新曲 MV", "Official Lyric Video"],
@@ -142,6 +147,8 @@ OUT_DIR = BASE_DIR / "outputs"
 CHARTS_DIR = BASE_DIR / "manual_charts"
 RANKINGS_FILE = DATA_DIR / "rankings.json"  # 実行日ごとのTOP10(順位変動に使用)
 ARTISTS_FILE = DATA_DIR / "artists.json"    # 邦楽判定のキャッシュ(API費用の節約)
+CHART_CACHE_FILE = DATA_DIR / "chart_cache.json"  # 抽出済みチャート(同じページなら再抽出しない)
+YT_JUDGED_FILE = DATA_DIR / "yt_judged.json"      # 判定済みのYouTube動画(同じ動画は再判定しない)
 
 # ============================================================
 # ユーティリティ
@@ -277,10 +284,98 @@ def claude_messages(payload: dict) -> dict:
         raise
 
 
+USAGE = {"calls": 0, "input": 0, "output": 0}
+
+
 def _claude_post(payload: dict) -> dict:
     api_key = os.environ.get("ANTHROPIC_API_KEY")
-    return http_post_json("https://api.anthropic.com/v1/messages", payload,
+    resp = http_post_json("https://api.anthropic.com/v1/messages", payload,
                           {"x-api-key": api_key, "anthropic-version": "2023-06-01"})
+    u = resp.get("usage") or {}
+    USAGE["calls"] += 1
+    USAGE["input"] += int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) \
+        + int(u.get("cache_creation_input_tokens") or 0)
+    USAGE["output"] += int(u.get("output_tokens") or 0)
+    return resp
+
+
+def usage_line() -> str:
+    if not USAGE["calls"]:
+        return "Claude API: 今回は使用なし(0トークン)"
+    return (f"Claude API: {USAGE['calls']}回 / 入力 {USAGE['input']:,} + 出力 {USAGE['output']:,} トークン"
+            f"(モデル {CONFIG['claude_model']})")
+
+
+def has_claude() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
+
+
+BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+def page_text(url: str) -> str:
+    """ページを自分で取得し、タグ・スクリプト・メニューを捨てて、文字だけを行ごとに返す(トークン0)"""
+    import html as _html
+    req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA, "Accept-Language": "ja,en;q=0.8"})
+    with urllib.request.urlopen(req, timeout=30) as res:
+        raw = res.read().decode(res.headers.get_content_charset() or "utf-8", errors="replace")
+    raw = re.sub(r"(?is)<(script|style|noscript|svg|head|nav|footer|iframe)\b.*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|td|th|h\d|dd|dt|span|a)>", "\n", raw)
+    text = _html.unescape(re.sub(r"<[^>]+>", " ", raw))
+    lines, seen = [], set()
+    for ln in text.splitlines():
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if not ln or len(ln) > 160:
+            continue
+        lines.append(ln)
+    return "\n".join(lines)
+
+
+def ranking_window(text: str, chars: int) -> str:
+    """「1」「1位」「01」だけの行(=ランキングの始まり)を探し、そこから一定の文字数だけ切り出す"""
+    m = re.search(r"(?m)^(第?0?1位?|No\.?\s?1)$", text)
+    start = max(0, m.start() - 600) if m else 0
+    return text[start:start + chars]
+
+
+CHART_TEXT_SYSTEM = """音楽チャートのページから抜き出した文字です。掲載されているランキングを抽出してください。
+書かれている内容だけを使い、推測・記憶で補わないこと。読み取れない順位は出さないこと。
+曲名とアーティスト名はページの表記のまま。
+出力はJSONオブジェクトのみ:
+{"period": "集計期間・公開日の表記 or null", "published_date": "YYYY-MM-DD or null",
+ "entries": [{"rank": 1, "title": "曲名", "artist": "アーティスト名"}]}"""
+
+
+def fetch_chart(src: dict) -> dict:
+    """チャートを取得する。費用の安い順: キャッシュ(0) → 直接取得+文字だけをHaikuで抽出 → (設定時のみ)web_fetch"""
+    try:
+        text = ranking_window(page_text(src["url"]), CONFIG["chart_text_chars"])
+    except Exception as e:
+        if CONFIG["allow_web_fetch_fallback"] and has_claude():
+            warn(f"{src['label']}: 直接取得できないため web_fetch で読み込みます(費用が高くなります): {e}")
+            return fetch_chart_with_claude(src)
+        raise RuntimeError(f"ページを直接取得できませんでした({e})。manual_charts/ のCSVで代用できます") from None
+    import hashlib
+    key = src["id"] + ":" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:20]
+    cache = load_json(CHART_CACHE_FILE, {})
+    if key in cache:
+        print("[info]   (前回と同じページのため、保存済みの結果を使います: 0トークン)")
+        return cache[key]
+    if not has_claude():
+        raise RuntimeError("ANTHROPIC_API_KEY がないため、このチャートは読み取りません")
+    resp = claude_messages({"model": CONFIG["claude_model"], "max_tokens": 3000, "system": CHART_TEXT_SYSTEM,
+                            "messages": [{"role": "user", "content":
+                                          f"{src['max_rank']}位まで抽出してください。\n\n{text}"}]})
+    out = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+    data = parse_json_lenient(out, "{")
+    result = {"period": data.get("period"), "published_date": data.get("published_date"),
+              "entries": data.get("entries") or []}
+    if len(result["entries"]) >= 5:
+        cache = {k: v for k, v in cache.items() if not k.startswith(src["id"] + ":")}  # 古い回は捨てる
+        cache[key] = result
+        save_json(CHART_CACHE_FILE, cache)
+    return result
 
 
 def fetch_chart_with_claude(src: dict) -> dict:
@@ -449,13 +544,20 @@ def fetch_youtube_discovery(src: dict, api_key: str, now: datetime) -> dict:
     if not cands:
         return {"period": None, "published_date": now.strftime("%Y-%m-%d"), "entries": []}
 
-    resp = claude_messages({
-        "model": CONFIG["claude_model"], "max_tokens": 6000, "system": YT_EXTRACT_SYSTEM,
-        "messages": [{"role": "user", "content": json.dumps(
-            [{k: c[k] for k in ("video_id", "video_title", "channel", "description")} for c in cands],
-            ensure_ascii=False)}]})
-    text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
-    judged = {a["video_id"]: a for a in parse_json_lenient(text, "[") if isinstance(a, dict)}
+    judged = load_json(YT_JUDGED_FILE, {})
+    todo = [c for c in cands if c["video_id"] not in judged]
+    if todo and has_claude():
+        resp = claude_messages({
+            "model": CONFIG["claude_model"], "max_tokens": 2000, "system": YT_EXTRACT_SYSTEM,
+            "messages": [{"role": "user", "content": json.dumps(
+                [{"video_id": c["video_id"], "title": c["video_title"][:100], "channel": c["channel"]}
+                 for c in todo], ensure_ascii=False)}]})
+        text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+        for a in parse_json_lenient(text, "["):
+            if isinstance(a, dict) and a.get("video_id"):
+                judged[a["video_id"]] = {k: a.get(k) for k in ("is_official_jpop", "artist", "song")}
+        cutoff = {c["video_id"] for c in cands}
+        save_json(YT_JUDGED_FILE, {k: v for k, v in judged.items() if k in cutoff or len(judged) < 400})
     entries = []
     for c in cands:
         a = judged.get(c["video_id"])
@@ -491,7 +593,7 @@ def gather_sources(now: datetime, yt_key: str | None) -> list[dict]:
             warn(f"{src['label']} の取得に失敗しました(集計から除外): {e}")
 
     for src in CONFIG["web_sources"]:
-        run(src, lambda s=src: fetch_chart_with_claude(s))
+        run(src, lambda s=src: fetch_chart(s))
     am = CONFIG["apple_music"]
     if am.get("enabled"):
         run(am, lambda: fetch_apple_music(am))
@@ -559,9 +661,12 @@ CLASSIFY_SYSTEM = """日本の音楽チャートに入った曲のリストで�
 
 def classify_jpop(pool: list[dict], cache: dict) -> None:
     todo = sorted({s["artist"] for s in pool if norm_key(s["artist"]) not in cache})
+    if todo and not has_claude():
+        warn("ANTHROPIC_API_KEY がないため、未判定のアーティストは邦楽として扱います(digest で要確認)")
+        todo = []
     if todo:
         print(f"[info] 邦楽判定中({len(todo)}アーティスト)...")
-        resp = claude_messages({"model": CONFIG["claude_model"], "max_tokens": 4000,
+        resp = claude_messages({"model": CONFIG["claude_model"], "max_tokens": 1500,
                                 "system": CLASSIFY_SYSTEM,
                                 "messages": [{"role": "user", "content": json.dumps(
                                     [{"artist": a, "songs": [s["title"] for s in pool if s["artist"] == a]}
@@ -631,19 +736,33 @@ ANALYSIS_SYSTEM = """あなたは邦楽メディア「J-MUSIC TOP10」の編集A
   "hitokoto": "15〜40文字の一言分析(データに基づく)", "quick_line": "10〜20文字のキャラのセリフ"}]"""
 
 
+def fallback_hitokoto(s: dict, source_labels: dict) -> str:
+    """Claudeを使わずに、チャートの順位だけで一言分析を作る"""
+    best = sorted(s["ranks"].items(), key=lambda kv: kv[1])[:2]
+    parts = [f"{source_labels[k]}で{v}位" for k, v in best]
+    return "、".join(parts) + (f"など{len(s['ranks'])}チャートにランクイン" if len(s["ranks"]) > 2 else "")
+
+
 def analyze_top(top: list[dict], source_labels: dict) -> None:
     payload = [{"key": s["key"], "artist": s["artist"], "title": s["title"],
                 "charts": {source_labels[k]: f"{v}位" for k, v in s["ranks"].items()},
-                "mv_title": s.get("video_title"), "mv_description": s.get("description"),
-                "mv_views": s.get("views"), "mv_published": s.get("published_at")} for s in top]
-    resp = claude_messages({"model": CONFIG["claude_model"], "max_tokens": 6000, "system": ANALYSIS_SYSTEM,
-                            "messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]})
-    text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
-    got = {a["key"]: a for a in parse_json_lenient(text, "[") if isinstance(a, dict) and a.get("key")}
+                "mv_title": s.get("video_title"), "mv_description": (s.get("description") or "")[:200],
+                "mv_views": s.get("views")} for s in top]
+    got = {}
+    if has_claude():
+        try:
+            resp = claude_messages({"model": CONFIG["claude_model"], "max_tokens": 2500, "system": ANALYSIS_SYSTEM,
+                                    "messages": [{"role": "user",
+                                                  "content": json.dumps(payload, ensure_ascii=False)}]})
+            text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
+            got = {a["key"]: a for a in parse_json_lenient(text, "[") if isinstance(a, dict) and a.get("key")}
+        except (ClaudeUnavailable, Exception) as e:
+            warn(f"一言分析にClaudeを使えなかったため、順位から定型文を作ります({str(e).strip()[:80]})")
     for s in top:
         a = got.get(s["key"], {})
         s.update({"genre": a.get("genre"), "tieup": a.get("tieup"),
-                  "keywords": a.get("keywords") or [], "hitokoto": a.get("hitokoto") or "",
+                  "keywords": a.get("keywords") or [],
+                  "hitokoto": a.get("hitokoto") or fallback_hitokoto(s, source_labels),
                   "quick_line": a.get("quick_line") or ""})
 
 # ============================================================
@@ -1402,8 +1521,9 @@ def main():
         print("[info] デモモード: 架空データで出力を生成します")
         sources = [{**s, "entries": clean_entries(s["entries"], s["max_rank"])} for s in DEMO_SOURCES]
     else:
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            sys.exit("ANTHROPIC_API_KEY が設定されていません(動作確認だけなら --demo を付けてください)")
+        if not has_claude():
+            warn("ANTHROPIC_API_KEY がないため、無料モードで動きます(Billboard・USENは読み取らず、"
+                 "一言分析は順位からの定型文になります)")
         if not yt_key:
             warn("YOUTUBE_API_KEY 未設定: MVリンクはYouTube検索リンクで代用し、新着MVの勢いは集計しません")
         sources = gather_sources(now, yt_key)
@@ -1490,8 +1610,11 @@ def main():
         except Exception as e:
             warn(f"Googleドライブへのアップロードに失敗: {e}")
 
-    notify_discord(files["digest.txt"])
-    print("\n" + files["digest.txt"])
+    print("[info] " + usage_line())
+    with (out_dir / "digest.txt").open("a", encoding="utf-8") as f:
+        f.write("\n\n" + usage_line())
+    notify_discord(files["digest.txt"] + "\n\n" + usage_line())
+    print("\n" + files["digest.txt"] + "\n\n" + usage_line())
 
 
 if __name__ == "__main__":
