@@ -400,7 +400,9 @@ def analyze_top(top: list[dict], labels: dict) -> None:
                 "annict_watchers": w.get("watchers"), "anilist_score": w.get("score"),
                 "aired_episodes": w.get("episode")} for w in top]
     try:
-        resp = claude_messages({"model": base.CONFIG["claude_model"], "max_tokens": 6000,
+        if not base.has_claude():
+            raise RuntimeError("ANTHROPIC_API_KEY がありません")
+        resp = claude_messages({"model": base.CONFIG["claude_model"], "max_tokens": 2500,
                                 "system": ANALYSIS_SYSTEM,
                                 "messages": [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]})
         text = "".join(b.get("text", "") for b in resp.get("content", []) if b.get("type") == "text")
@@ -820,8 +822,11 @@ def main():
             base.upload_with_drive_api(out_dir, today_s)
         except Exception as e:
             warn(f"Googleドライブへのアップロードに失敗: {e}")
-    base.notify_discord(files["digest.txt"])
-    print("\n" + files["digest.txt"])
+    print("[info] " + base.usage_line())
+    with (out_dir / "digest.txt").open("a", encoding="utf-8") as f:
+        f.write("\n\n" + base.usage_line())
+    base.notify_discord(files["digest.txt"] + "\n\n" + base.usage_line())
+    print("\n" + files["digest.txt"] + "\n\n" + base.usage_line())
 
 
 if __name__ == "__main__":
